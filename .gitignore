@@ -28,3 +28,9 @@ rustc-ice-*.txt
 .env
 .env.*
 !.env.example
+
+# Emacs backup, auto-save and lock files. A backup of a secrets file
+# (.env~, #.env#) holds the same keys, and .env.* doesn't match it.
+*~
+\#*\#
+.#*
