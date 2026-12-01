@@ -3,7 +3,7 @@
   "mode": "vendored",
   "dependencies": {
     "mhclg-aaai/myelin": {
-      "version": "0.5.2"
+      "version": "0.6.2"
     }
   },
   "agents": [
