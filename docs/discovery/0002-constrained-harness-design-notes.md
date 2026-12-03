@@ -80,9 +80,8 @@ A **hybrid graph** is a harness whose top-level structure is a state machine wri
   contract (schema).
 - **Edges**: transitions owned by code, enabled by nodes' I/O signatures
 
-**There are no agentic (pre-built open-loop) nodes.** An earlier draft
-allowed nodes that call an open-loop agent internally. They are ruled
-out. This does **not** rule out open loops: one is trivially built as
+**There are no agentic (pre-built open-loop) nodes**: no node calls
+an open-loop agent internally. This does **not** rule out open loops: one is trivially built as
 a `loop` around an LLM node that suggests tools, with a `branch` to
 the tool nodes and back. What the ban removes is the **black box**: a
 pre-built open-loop harness whose tool calls, termination and context
@@ -280,9 +279,9 @@ spec diff that triggers a policy re-check and review.
 
 ## 6. Core model: typed atoms plus combinators
 
-**No open loops inside a guard.** An earlier draft allowed the central
-call between `prepare` and `check` to be an open-loop agent with
-read-only tools. That is ruled out. Even read-only tools give the model
+**No open loops inside a guard.** The central call between `prep`
+and `check` is never an open-loop agent, not even one with read-only
+tools. Even read-only tools give the model
 direct access, bring untrusted or sensitive content into its context,
 and can leak data (a read-only fetch can carry data in its URL). The
 central call is always a single LLM message call. Work that seems to
@@ -356,6 +355,19 @@ guard(prep, call, check, max_tries, state_type) : Input → Checked<T> | Escape<
 - **Running out of tries means "not possible".** If `max_tries` is
   reached and the checker has still not accepted, the guard's output
   is `Escape<Failure>`.
+- **Open: a fixed maximum may be the wrong stopping rule.** A cap
+  stops on the count, whether or not the loop is getting anywhere;
+  myelin's capped redrafts showed the cost. Ideally `check` would
+  assess how likely the loop is to reach good-enough output
+  eventually, and stop on that. That needs state on the checker's
+  side, so it can compare attempts: a `CheckState` that `check` takes
+  and returns, which may hold earlier `Raw<T>` because `Raw<T>` may
+  flow into a checker. `check` would then return
+  `Escape<NotConverging>` instead of the guard running out of tries.
+  A hard ceiling might remain as a backstop whose firing is itself a
+  finding. Note 0011 sketches this for probe B2, along with
+  `Retry<Critique>`, where the critique is read by `prep` together
+  with the previous `CallInput`.
 
 - `Raw<T>` may flow **only** into a checker. Only a checker's `Accept`
   produces `Checked<T>`, the only type other atoms accept. Unchecked
@@ -443,7 +455,9 @@ Nesting is bounded by **types, labels and maximum tries**, not by shape:
   terminates. eshr is a framework for experimenting with constrainable
   harnesses, not a deployable product, so there are no cost or token
   budgets: they would cripple the experiment without saying anything
-  about constrainedness.
+  about constrainedness. **Open:** whether a fixed maximum is the
+  right bound, or a convergence judgement in `check` with a backstop
+  ceiling (§6.4).
 - **Waits are bounded or declared.** Every wait on an external event
   (a person, CI, an API) declares either a deadline or an explicit
   block until the event arrives. A recorded block is not a hung
@@ -624,9 +638,15 @@ potential.
 **Method.** Most blockers can be probed without building eshr at all,
 by paper exercises or a hand-wired prototype (plain code, no spec
 language, runtime or checker). If the premise fails there, the
-framework would not have rescued it. Each **stopping criterion is
-written down before the test is run**, so a result cannot be
-explained away afterwards.
+framework would not have rescued it.
+
+**Whether to stop is a human judgement, made when the experiments are
+in.** No threshold set in advance can decide it for every blocker. B2,
+for example, measures how far models rely on an open loop; the answer
+lies somewhere between "completely" and "not at all", and what degree
+of reliance makes avoiding the open loop not worth the cost is a
+judgement. The *stop if* lines below say what kind of result would
+argue for stopping, not a threshold that decides it.
 
 ### 7.2 Hard blockers
 
@@ -642,20 +662,29 @@ everything.
   Argument-level injection ("locks the verb, not the object") is the
   other likely assurance blocker.
 
-**B2. Do models collapse under CCA conditions?** A hand-wired
-prototype. Models are trained in open loops, and eshr changes several
-things about how they are used, each of which could hurt performance
-on its own. Isolate them where possible:
-- tool *suggestion* through an output schema (a sum type), against
-  native tool calling;
-- no transcript: a single call over assembled context, with a
-  deliberately naive `prep`;
-- narrow retry feedback: an enum `Retry<Reason>`, against raw text.
+**B2. How far do models rely on an open loop?** A hand-wired
+prototype. Models are trained in open loops, so they may rely on one.
+The answer lies between "completely" and "not at all"; the closer to
+"completely", the more it costs to avoid the open loop.
 
-Run a small task set as a hand-wired graph and as the same model in a
-native tool loop.
-- *Stop if* success drops sharply on tasks with cheap checks, which
-  is where constrained designs should do well.
+B2 tests whether **eshr's model-call loop produces output comparable
+to an open-loop agent**. The unit of comparison is the whole loop,
+not the single call: individual calls are expected to fail, which is
+why every call sits in a `prep → call → check` loop. Task
+decomposition is B3's question.
+- **OLA:** a familiar open-loop harness, where the model's output can
+  request tool calls or decide to stop and reply.
+- **CCA:** a single `guard`, with **one generic `prep` and `check`
+  used across a range of tasks**, not a design per task. Everything
+  task-specific enters as data, so defining the experiment starts
+  with the I/O contracts that license connecting atoms.
+- Same tasks, same model, same tools for both arms. Measure task
+  performance by a grader, and convergence by tokens of each type.
+- *Stop if* the generic loop does not produce anything sensible,
+  since then the eshr idea probably doesn't work.
+
+Note 0011 develops the design: the contracts, the loop's stopping
+rule (a decision model as one element of `check`), and open questions.
 
 **B3. How far up the ladder can useful work go?** Because explicit
 loops are allowed (§3), every task can be expressed at the open-loop
