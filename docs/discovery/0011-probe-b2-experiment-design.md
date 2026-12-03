@@ -167,6 +167,19 @@ confidence; a `score` returns a probability-weighted level from 2 to
 not charged), though `check`'s calls still count towards the CCA's
 cost.
 
+**Access is blocked on a gateway permission.** The gateway deployment
+`gpt-6-luna/decisions/decisions` is the Decisions API: a probe on
+3 December 2026 (appendix) reached the backend operation
+`POST /openai/v1/decisions`. The gateway accepted the subscription key
+and Azure AD token, but the backend refused with 401
+`PermissionDenied`, because the calling principal lacks the data
+action `Microsoft.CognitiveServices/accounts/OpenAI/decisions/create`.
+This is with the gateway team. The request body was not validated, so
+the question field names in the probe (`name`, `type`, `question`)
+are untested. The connector cannot build Decisions requests; the probe
+uses its private `_make_client` and the OpenAI client's generic
+`post()`. Adding a call is `communitiesuk/aaai_apim_connector#3`.
+
 How it fits the contracts:
 
 - **Each acceptance criterion becomes a predicate question.** That
@@ -251,12 +264,10 @@ then show which stopping rules would have worked.
   should be judged by a grader outside both arms, fixed before either
   runs, because `check` is part of the system under test. For tasks
   with cheap checks, the grader and `check` may run the same test.
-- **Is the gateway's `luna-decisions` the Decisions API?** The
-  gateway exposes model endpoints only, and `luna-decisions` is one of
-  them. Nobody is known to have used it yet. Does it accept Decisions
-  API requests (`questions`, typed answers), or is it something else
-  behind a chat-completions path? Note 0010 tested chat completions
-  only.
+- **What request body does the gateway's Decisions endpoint accept?**
+  Untested until the permission is granted: the question field names,
+  and whether the `api-version` query parameter the connector adds is
+  accepted.
 - **What other elements does `check` have?** The decision model is
   one. What produces prose critique, if the loop needs it, and what
   turns probabilities into accept, retry or `NotConverging`?
@@ -277,6 +288,132 @@ then show which stopping rules would have worked.
 ## Next steps
 
 - Settle the contracts, starting with where tools live, then `check`'s acceptance criteria, the critique, whether `prep` sees the previous output, and `CheckState`.
-- Test whether the gateway's `luna-decisions` endpoint accepts Decisions API requests.
+- When the gateway team has granted the `decisions/create` data action, rerun the probe (appendix) and settle the request body.
 - Choose a range of tasks to test the generic loop.
-- Land the matching changes to note 0002 (B2 reworded in §7.2, the §7.1 method change, fixed maximum tries in question in §6.4 and §6.6), which are on their own branch.
+
+## Appendix: the Decisions probe
+
+Run from the repository root with `uv run check_decisions.py`. It loads the settings file itself and prints no value from it; `APIM_LUNA_DECISIONS` holds the deployment path, and the script reports only which form of the path it found. One request, no retries, because of the gateway's rate cap.
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "python-dotenv>=1.0.0",
+#     "apim-connector @ git+https://github.com/communitiesuk/aaai_apim_connector",
+# ]
+# ///
+"""Probe the gateway's Luna-decisions endpoint with one Decisions API request.
+
+Loads the dotenv file nearest the working directory itself and never prints
+any value it sets; every loaded value is scrubbed from all output.
+
+Auth and base URL come from communitiesuk/aaai_apim_connector (_make_client:
+an OpenAI client at {APIM_AZ_URL}/{project}/{deployment} with the Azure AD
+token and subscription key). The connector's call_llm_api only builds chat
+completions, so the request is sent with that client's generic post().
+
+The target is .../gpt-6-luna/decisions/decisions. APIM_LUNA_DECISIONS may
+hold that whole path, or part of it; the script reports which form it found,
+not the value.
+
+Usage: uv run check_decisions.py [--body-variant N]
+"""
+
+import argparse
+import json
+import os
+import sys
+from urllib.parse import urlparse
+
+from dotenv import dotenv_values, find_dotenv
+
+DEFAULT_PROJECT = "eshr"
+
+BODIES = [
+    # 0: best guess from the Decisions guide's description
+    {
+        "model": "gpt-6-luna",
+        "input": "Hello there, how are you today?",
+        "questions": [
+            {"name": "is_greeting", "type": "predicate",
+             "question": "The input is a greeting."},
+        ],
+    },
+]
+
+
+def with_scheme(url: str) -> str:
+    url = url.rstrip("/")
+    return url if "://" in url else f"https://{url}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--body-variant", type=int, default=0)
+    args = parser.parse_args()
+
+    path = find_dotenv(usecwd=True)
+    print(f"settings file: {'found' if path else 'none found'}")
+    values = {k: v for k, v in dotenv_values(path).items() if v} if path else {}
+    secrets = [v for v in values.values() if len(v) >= 4]
+
+    def scrub(text: str) -> str:
+        for secret in sorted(secrets, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        return text
+
+    needed = ["APIM_SUBSCRIPTION_KEY", "APIM_AZ_URL", "APIM_LUNA_DECISIONS"]
+    missing = [v for v in needed if v not in values]
+    if missing:
+        print(f"NOT SET: {', '.join(missing)}")
+        return 2
+
+    project = values.get("APIM_PROJECT_NAME") or DEFAULT_PROJECT
+    az_url = with_scheme(values["APIM_AZ_URL"])
+    scope = f"api://{urlparse(az_url).netloc}/.default"
+    secrets += [az_url, scope]
+    os.environ.update({"APIM_BASE_URL": az_url, "APIM_PROJECT_NAME": project,
+                       "APIM_SUBSCRIPTION_KEY": values["APIM_SUBSCRIPTION_KEY"],
+                       "APIM_TOKEN_SCOPE": scope})
+
+    import openai
+    from apim_connector.client import _get_access_token, _make_client
+
+    try:
+        token = _get_access_token()
+    except Exception as exc:
+        print(f"azure token: FAILED: {type(exc).__name__}: {scrub(str(exc))[:300]}")
+        return 1
+    secrets.append(token)
+    print("azure token: obtained")
+
+    var = values["APIM_LUNA_DECISIONS"].strip("/")
+    if var.endswith("decisions/decisions"):
+        form, deployment, rel = "A: variable holds the whole path", var.rsplit("/", 1)[0], "decisions"
+    elif var.endswith("/decisions"):
+        form, deployment, rel = "B: variable ends in one /decisions", var, "decisions"
+    else:
+        form, deployment, rel = "C: variable is the deployment only", var, "decisions/decisions"
+    print(f"variable form: {form}")
+
+    body = BODIES[args.body_variant]
+    print(f"body variant {args.body_variant}: {json.dumps(body)}")
+    client = _make_client(deployment).with_options(max_retries=0)
+    try:
+        result = client.post(rel, body=body, cast_to=object)
+    except openai.APIStatusError as exc:
+        print(f"HTTP {exc.status_code}")
+        print(scrub(exc.response.text)[:2000])
+        return 1
+    except Exception as exc:
+        print(f"FAILED: {type(exc).__name__}: {scrub(str(exc))[:500]}")
+        return 1
+    print("HTTP 200")
+    print(scrub(json.dumps(result, indent=2))[:3000])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
