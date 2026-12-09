@@ -167,18 +167,35 @@ confidence; a `score` returns a probability-weighted level from 2 to
 not charged), though `check`'s calls still count towards the CCA's
 cost.
 
-**Access is blocked on a gateway permission.** The gateway deployment
-`gpt-6-luna/decisions/decisions` is the Decisions API: a probe on
-3 December 2026 (appendix) reached the backend operation
-`POST /openai/v1/decisions`. The gateway accepted the subscription key
-and Azure AD token, but the backend refused with 401
-`PermissionDenied`, because the calling principal lacks the data
-action `Microsoft.CognitiveServices/accounts/OpenAI/decisions/create`.
-This is with the gateway team. The request body was not validated, so
-the question field names in the probe (`name`, `type`, `question`)
-are untested. The connector cannot build Decisions requests; the probe
-uses its private `_make_client` and the OpenAI client's generic
-`post()`. Adding a call is `communitiesuk/aaai_apim_connector#3`.
+**The endpoint works through the gateway.** The gateway deployment
+`gpt-6-luna/decisions/decisions` is the Decisions API (backend
+operation `POST /openai/v1/decisions`). A probe on 9 December 2026
+(appendix) returned answers for all three question types. The calling
+principal needs the data action
+`Microsoft.CognitiveServices/accounts/OpenAI/decisions/create`, which
+the gateway team has granted.
+
+The request must carry no `api-version` query parameter: with the
+connector's default (`2024-10-21`) the backend returns 400 "API
+version not supported". The body is `model`, `input` and `questions`.
+Every question has `name`, `type` and `instructions`. A `choice` also
+has `choices`, a list of `{"value": ...}` objects, and a `score` has
+`levels`, a list of `{"label": ...}` objects. These are the required
+fields, found from the backend's validation errors; optional fields
+were not tested.
+
+Each answer repeats the question's `type` and `name`. A `predicate`
+answer has a `probability`. A `choice` answer has the chosen `choice`,
+`probabilities` per value and a `confidence`. A `score` answer has a
+`score`, `probabilities` per level and a `confidence`; levels are
+numbered from 0 in the order given, so three levels score from 0 to 2.
+A request with three questions used 376 input tokens and no output
+tokens.
+
+The connector cannot build Decisions requests; the probe uses its
+private `_make_client`, clears the `api-version` parameter that adds,
+and sends the body with the OpenAI client's generic `post()`. Adding a
+call is `communitiesuk/aaai_apim_connector#3`.
 
 How it fits the contracts:
 
@@ -264,10 +281,6 @@ then show which stopping rules would have worked.
   should be judged by a grader outside both arms, fixed before either
   runs, because `check` is part of the system under test. For tasks
   with cheap checks, the grader and `check` may run the same test.
-- **What request body does the gateway's Decisions endpoint accept?**
-  Untested until the permission is granted: the question field names,
-  and whether the `api-version` query parameter the connector adds is
-  accepted.
 - **What other elements does `check` have?** The decision model is
   one. What produces prose critique, if the loop needs it, and what
   turns probabilities into accept, retry or `NotConverging`?
@@ -288,12 +301,11 @@ then show which stopping rules would have worked.
 ## Next steps
 
 - Settle the contracts, starting with where tools live, then `check`'s acceptance criteria, the critique, whether `prep` sees the previous output, and `CheckState`.
-- When the gateway team has granted the `decisions/create` data action, rerun the probe (appendix) and settle the request body.
 - Choose a range of tasks to test the generic loop.
 
 ## Appendix: the Decisions probe
 
-Run from the repository root with `uv run check_decisions.py`. It loads the settings file itself and prints no value from it; `APIM_LUNA_DECISIONS` holds the deployment path, and the script reports only which form of the path it found. One request, no retries, because of the gateway's rate cap.
+Run from the repository root with `uv run check_decisions.py`. It loads the settings file itself and prints no value from it; `APIM_LUNA_DECISIONS` holds the deployment path, and the script reports only which form of the path it found. `--body-variant 1` asks all three question types; the default asks one predicate. One request, no retries, because of the gateway's rate cap.
 
 ```python
 # /// script
@@ -312,6 +324,8 @@ Auth and base URL come from communitiesuk/aaai_apim_connector (_make_client:
 an OpenAI client at {APIM_AZ_URL}/{project}/{deployment} with the Azure AD
 token and subscription key). The connector's call_llm_api only builds chat
 completions, so the request is sent with that client's generic post().
+The client also adds an api-version query parameter, which this endpoint
+rejects, so the script clears it.
 
 The target is .../gpt-6-luna/decisions/decisions. APIM_LUNA_DECISIONS may
 hold that whole path, or part of it; the script reports which form it found,
@@ -331,13 +345,30 @@ from dotenv import dotenv_values, find_dotenv
 DEFAULT_PROJECT = "eshr"
 
 BODIES = [
-    # 0: best guess from the Decisions guide's description
+    # 0: one predicate
     {
         "model": "gpt-6-luna",
         "input": "Hello there, how are you today?",
         "questions": [
             {"name": "is_greeting", "type": "predicate",
-             "question": "The input is a greeting."},
+             "instructions": "The input is a greeting."},
+        ],
+    },
+    # 1: all three question types
+    {
+        "model": "gpt-6-luna",
+        "input": "Hello there, how are you today?",
+        "questions": [
+            {"name": "is_greeting", "type": "predicate",
+             "instructions": "The input is a greeting."},
+            {"name": "tone", "type": "choice",
+             "instructions": "The tone of the input.",
+             "choices": [{"value": "friendly"}, {"value": "neutral"},
+                         {"value": "hostile"}]},
+            {"name": "politeness", "type": "score",
+             "instructions": "How polite the input is.",
+             "levels": [{"label": "rude"}, {"label": "neutral"},
+                        {"label": "polite"}]},
         ],
     },
 ]
@@ -399,7 +430,8 @@ def main() -> int:
 
     body = BODIES[args.body_variant]
     print(f"body variant {args.body_variant}: {json.dumps(body)}")
-    client = _make_client(deployment).with_options(max_retries=0)
+    client = _make_client(deployment).with_options(
+        max_retries=0, set_default_query={})
     try:
         result = client.post(rel, body=body, cast_to=object)
     except openai.APIStatusError as exc:
